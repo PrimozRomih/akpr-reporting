@@ -1,0 +1,16 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Credentials & secrets — never commit these
+service_account.json
+google_client_secrets.json
+google_token.json
+meta_session.json
+.env
+
+# Logs
+logs/
+*.log
