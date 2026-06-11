@@ -14,6 +14,7 @@ import io
 import os
 import re
 import time
+from datetime import date
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -24,8 +25,11 @@ from googleapiclient.http import MediaIoBaseUpload
 
 import config
 
+from google.oauth2.service_account import Credentials as SACredentials
+
 TOKEN_FILE = os.path.join(os.path.dirname(__file__), "google_token.json")
-ROOT_FOLDER_NAME = "AKPR Reporting"
+ROOT_FOLDER_NAME  = "AKPR Reporting"
+THUMB_FOLDER_NAME = "Thumbnails"
 
 
 def _get_creds():
@@ -218,21 +222,15 @@ def _populate_doc_content(
     docs_service,
     doc_id: str,
     adset_name: str,
-    landing_url: str,
-    week_label: str,
     ads: list,
-    currency: str,
 ) -> None:
-    """Overwrite a Google Doc with the current week's ad set report."""
-    # Get current doc length so we can clear it
+    """Overwrite a Google Doc with the ad set's copy + performance snapshot."""
     doc = docs_service.documents().get(documentId=doc_id).execute()
     end_idx = 1
     for el in doc.get("body", {}).get("content", []):
         end_idx = max(end_idx, el.get("endIndex", 1))
 
     api_requests = []
-
-    # Clear existing body (the doc always keeps one trailing newline at end_idx-1)
     if end_idx > 2:
         api_requests.append({
             "deleteContentRange": {
@@ -240,71 +238,45 @@ def _populate_doc_content(
             }
         })
 
-    # Build (text, style, link_url) tuples
-    # link_url is only set for the [View Creative] token
     text_parts = []  # (text, paragraph_style, link_url_or_None)
-
     text_parts.append((f"{adset_name}\n", "HEADING_1", None))
-    text_parts.append((f"Week: {week_label}\n", "NORMAL_TEXT", None))
-    if landing_url:
-        text_parts.append((f"Landing Page: {landing_url}\n", "NORMAL_TEXT", None))
-    text_parts.append(("\n", "NORMAL_TEXT", None))
+    text_parts.append((f"Updated: {date.today().isoformat()}\n\n", "NORMAL_TEXT", None))
 
     for ad in ads:
-        results  = ad.get("leads", 0)
-        spend    = ad["spend"]
-        ctr      = ad["ctr"]
-        cpl      = round(spend / results, 2) if results > 0 else 0
-        winner   = "YES" if ad.get("is_winner") else "NO"
-        cost_str = f"{currency} {cpl:.2f}" if results > 0 else "—"
+        ad_name      = ad.get("ad_name", "")
+        headline     = ad.get("headline", "")
+        description  = ad.get("description", "")
+        primary_text = ad.get("primary_text", "")
+        landing_url  = ad.get("landing_page_url", "")
+        ci_status    = ad.get("ci_status", "")
+        spend_7d     = ad.get("spend_7d") or 0
+        results_7d   = ad.get("results_7d") or 0
+        cpl_7d       = ad.get("cpl_7d")
 
-        # Ad name as H2
-        text_parts.append((f"{ad['ad_name']}\n", "HEADING_2", None))
+        text_parts.append((f"{ad_name}\n", "HEADING_2", None))
 
-        # Headlines: numbered list from asset_feed_spec if available, else single
-        headlines = ad.get("headlines") or ([ad["headline"]] if ad.get("headline") else [])
-        if len(headlines) == 1:
-            text_parts.append((f"Headline: {headlines[0]}\n", "NORMAL_TEXT", None))
-        elif len(headlines) > 1:
-            text_parts.append(("Headlines:\n", "NORMAL_TEXT", None))
-            for i, h in enumerate(headlines, 1):
-                text_parts.append((f"  {i}. {h}\n", "NORMAL_TEXT", None))
+        if headline:
+            text_parts.append((f"Headline: {headline}\n", "NORMAL_TEXT", None))
+        if description:
+            text_parts.append((f"Description: {description}\n", "NORMAL_TEXT", None))
+        if primary_text:
+            text_parts.append((f"Primary Text:\n{primary_text}\n\n", "NORMAL_TEXT", None))
+        if landing_url:
+            text_parts.append(("Landing Page: ", "NORMAL_TEXT", None))
+            text_parts.append((f"{landing_url}\n", "NORMAL_TEXT", landing_url))
 
-        # Bodies: numbered list from asset_feed_spec if available, else single
-        bodies = ad.get("bodies") or ([ad["body"]] if ad.get("body") else [])
-        if len(bodies) == 1:
-            text_parts.append((f"Primary Text:\n{bodies[0]}\n", "NORMAL_TEXT", None))
-        elif len(bodies) > 1:
-            text_parts.append(("Primary Texts:\n", "NORMAL_TEXT", None))
-            for i, b in enumerate(bodies, 1):
-                text_parts.append((f"  {i}. {b}\n", "NORMAL_TEXT", None))
-
-        # [View Creative] hyperlink
-        creative_url = ad.get("video_permalink") or ad.get("thumbnail_url") or ad.get("link_url", "")
-        if creative_url:
-            text_parts.append(("[View Creative]\n", "NORMAL_TEXT", creative_url))
-        elif ad.get("thumbnail_url"):
-            text_parts.append((f"Creative: {ad['thumbnail_url']}\n", "NORMAL_TEXT", None))
-
+        cpl_str = f"\u20ac{cpl_7d:.2f}" if cpl_7d is not None else "\u2014"
         text_parts.append((
-            f"CTR: {ctr:.2f}%  |  Risultati: {results}  |  "
-            f"Cost per Result: {cost_str}  |  Spend: {currency} {spend:.2f}\n",
+            f"{ci_status}  |  Spend 7d: \u20ac{spend_7d:.2f}  |  "
+            f"Results 7d: {results_7d}  |  CPL 7d: {cpl_str}\n\n",
             "NORMAL_TEXT", None,
         ))
-        text_parts.append((f"Winner: {winner}\n", "NORMAL_TEXT", None))
-        text_parts.append(("\n", "NORMAL_TEXT", None))
 
     full_text = "".join(t for t, _, __ in text_parts)
-
-    # Insert all text at once
     api_requests.append({
-        "insertText": {
-            "location": {"index": 1},
-            "text": full_text,
-        }
+        "insertText": {"location": {"index": 1}, "text": full_text}
     })
 
-    # Apply paragraph styles and hyperlinks
     idx = 1
     for text, style, link_url in text_parts:
         if style != "NORMAL_TEXT" and text.strip():
@@ -316,19 +288,21 @@ def _populate_doc_content(
                 }
             })
         if link_url and text.strip():
-            # Apply hyperlink to the text (excluding trailing newline)
             link_text = text.rstrip("\n")
-            api_requests.append({
-                "updateTextStyle": {
-                    "range": {"startIndex": idx, "endIndex": idx + len(link_text)},
-                    "textStyle": {
-                        "link": {"url": link_url},
-                        "foregroundColor": {"color": {"rgbColor": {"red": 0.07, "green": 0.38, "blue": 0.78}}},
-                        "underline": True,
-                    },
-                    "fields": "link,foregroundColor,underline",
-                }
-            })
+            if link_text:
+                api_requests.append({
+                    "updateTextStyle": {
+                        "range": {"startIndex": idx, "endIndex": idx + len(link_text)},
+                        "textStyle": {
+                            "link": {"url": link_url},
+                            "foregroundColor": {"color": {"rgbColor": {
+                                "red": 0.07, "green": 0.38, "blue": 0.78
+                            }}},
+                            "underline": True,
+                        },
+                        "fields": "link,foregroundColor,underline",
+                    }
+                })
         idx += len(text)
 
     docs_service.documents().batchUpdate(
@@ -337,10 +311,7 @@ def _populate_doc_content(
     ).execute()
 
 
-def ensure_adset_docs(
-    accounts: List[dict],
-    date_range: Optional[Dict] = None,
-) -> Dict[Tuple[str, str], str]:
+def ensure_adset_docs(accounts: List[dict]) -> Dict[Tuple[str, str], str]:
     """
     For each unique Ad Set in the given accounts, ensure a Google Doc exists.
     Docs live in: AKPR Reporting / [Account Name] / Docs / [Account] - [Ad Set].
@@ -350,44 +321,121 @@ def ensure_adset_docs(
     docs_service = _get_docs_service()
     root_id      = _find_or_create_folder(service, ROOT_FOLDER_NAME)
     result: Dict[Tuple[str, str], str] = {}
-    week_label = (
-        f"{date_range['since']} to {date_range['until']}" if date_range else ""
-    )
 
     for account in accounts:
         acc_name = account["name"]
-        currency = account.get("currency", "EUR")
-        rows     = account.get("rows", [])
+        ads      = account.get("ads", [])
 
         client_folder_id = _find_or_create_folder(service, acc_name, root_id)
         docs_folder_id   = _find_or_create_folder(service, "Docs", client_folder_id)
 
-        # Group rows by ad set
-        adset_rows: Dict[str, list] = {}
-        for row in rows:
-            adset = row.get("adset_name", "")
+        # Group ads by ad set
+        adset_ads: Dict[str, list] = {}
+        for ad in ads:
+            adset = ad.get("adset_name", "")
             if adset:
-                adset_rows.setdefault(adset, []).append(row)
+                adset_ads.setdefault(adset, []).append(ad)
 
-        for adset in sorted(adset_rows.keys()):
-            ads      = adset_rows[adset]
-            doc_name = f"{acc_name} - {adset}"
-            doc_url  = _find_or_create_doc(service, doc_name, docs_folder_id)
-            result[(acc_name, adset)] = doc_url
+        for adset_name in sorted(adset_ads.keys()):
+            adset_ad_list = adset_ads[adset_name]
+            doc_name      = f"{acc_name} - {adset_name}"
+            doc_url       = _find_or_create_doc(service, doc_name, docs_folder_id)
+            result[(acc_name, adset_name)] = doc_url
 
-            landing_url = next(
-                (ad.get("link_url", "") for ad in ads if ad.get("link_url")), ""
-            )
             doc_id = _get_doc_id(doc_url)
             try:
-                _populate_doc_content(
-                    docs_service, doc_id, adset, landing_url, week_label, ads, currency
-                )
+                _populate_doc_content(docs_service, doc_id, adset_name, adset_ad_list)
                 print(f"    Doc updated: {doc_name[:70]}")
             except Exception as e:
                 print(f"    Warning: could not update doc '{doc_name}': {e}")
 
             time.sleep(0.5)  # avoid Docs API rate limits
+
+    return result
+
+
+def _get_sa_drive_service():
+    """Drive v3 service using service account credentials (no user OAuth needed)."""
+    creds = SACredentials.from_service_account_file(
+        config.GOOGLE_SERVICE_ACCOUNT_FILE,
+        scopes=["https://www.googleapis.com/auth/drive"],
+    )
+    return build("drive", "v3", credentials=creds)
+
+
+def _find_file_in_folder(service, file_name: str, folder_id: str) -> Optional[str]:
+    """Return file_id if name exists (non-trashed) in folder, else None."""
+    safe = file_name.replace("'", "\\'")
+    results = service.files().list(
+        q=(
+            f"name = '{safe}' and '{folder_id}' in parents "
+            "and trashed = false"
+        ),
+        fields="files(id)",
+        pageSize=1,
+    ).execute()
+    files = results.get("files", [])
+    return files[0]["id"] if files else None
+
+
+def upload_thumbnails_for_ci(ads: List[dict], account_name: str) -> Dict[str, str]:
+    """
+    For every ad that has a thumbnail_url, download it and upload to Drive
+    under AKPR Reporting/Thumbnails/{account_name}/ using user OAuth credentials
+    (google_token.json — same auth as the existing Docs flow).
+
+    Files are named thumb_{ad_id}.jpg.  Existing files are reused.
+    Returns {ad_id: 'https://drive.google.com/thumbnail?id=FILE_ID&sz=w400'}.
+    On any failure the affected ad is silently skipped.
+    """
+    result: Dict[str, str] = {}
+    try:
+        service   = _get_service()          # user OAuth (google_token.json)
+        root_id   = _find_or_create_folder(service, ROOT_FOLDER_NAME)
+        thumb_id  = _find_or_create_folder(service, THUMB_FOLDER_NAME, root_id)
+        folder_id = _find_or_create_folder(service, _safe_name(account_name), thumb_id)
+    except Exception as e:
+        print(f"    Warning: Drive thumbnail folder setup failed: {e}")
+        return result
+
+    for ad in ads:
+        ad_id    = ad.get("ad_id", "")
+        src_url  = ad.get("thumbnail_url", "")
+        if not ad_id or not src_url:
+            continue
+
+        file_name = f"thumb_{ad_id}.jpg"
+        try:
+            # Reuse if already uploaded
+            existing_id = _find_file_in_folder(service, file_name, folder_id)
+            if existing_id:
+                result[ad_id] = (
+                    f"https://drive.google.com/thumbnail?id={existing_id}&sz=w400"
+                )
+                continue
+
+            image_bytes = _download_image(src_url)
+            if not image_bytes:
+                continue
+
+            media    = MediaIoBaseUpload(io.BytesIO(image_bytes), mimetype="image/jpeg")
+            uploaded = service.files().create(
+                body={"name": file_name, "parents": [folder_id]},
+                media_body=media,
+                fields="id",
+            ).execute()
+            file_id = uploaded["id"]
+
+            service.permissions().create(
+                fileId=file_id,
+                body={"type": "anyone", "role": "reader"},
+            ).execute()
+
+            result[ad_id] = (
+                f"https://drive.google.com/thumbnail?id={file_id}&sz=w400"
+            )
+        except Exception as e:
+            print(f"    Warning: thumb upload failed for {ad_id}: {e}")
 
     return result
 

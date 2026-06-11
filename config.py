@@ -12,17 +12,20 @@ GOOGLE_SERVICE_ACCOUNT_FILE = os.environ.get(
 )
 GOOGLE_SHEETS_SPREADSHEET_ID = os.environ["GOOGLE_SHEETS_SPREADSHEET_ID"]
 
-# Reporting window: last 7 days
-REPORT_DAYS = 7
+# Max lookback window for daily insights
+LOOKBACK_DAYS = 90
 
-# Winning ads threshold: top 20%
-WINNING_ADS_PERCENTILE = 0.80
-
-# Tab name overrides: Meta account name → Sheet tab name
+# Tab name overrides: Meta account name -> Sheet tab name
 TAB_NAME_MAP = {
     "SunContract NORDSTAR": "SunContract",
     "MH+": "MH+",
 }
 
-# Only these accounts get their own weekly client tab
+# Only these accounts get their own CI tab
 CLIENT_ACCOUNTS = set(TAB_NAME_MAP.keys())
+
+# Target CPL per account (EUR). None = not yet configured.
+TARGET_CPL = {
+    "SunContract NORDSTAR": 9.0,
+    "MH+": None,
+}
