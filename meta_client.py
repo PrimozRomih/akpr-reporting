@@ -41,7 +41,7 @@ WINDOWS = [
 ]
 
 CREATIVE_FIELDS = (
-    "id,link_url,"
+    "id,link_url,image_hash,"
     "call_to_action_type,title,body,"
     "object_story_spec,asset_feed_spec"
 )
@@ -294,93 +294,214 @@ def _parse_creative_data(creative: dict) -> dict:
     oss        = creative.get("object_story_spec") or {}
     video_data = oss.get("video_data") or {}
     link_data  = oss.get("link_data") or {}
+    afs        = creative.get("asset_feed_spec") or {}
 
+    # ── Landing URL: afs.link_urls first, then oss fallbacks ──────────────────
+    afs_links = [l.get("website_url", "") for l in afs.get("link_urls", []) if l.get("website_url")]
     link_url = (
-        creative.get("link_url") or
-        link_data.get("link") or
-        video_data.get("call_to_action", {}).get("value", {}).get("link", "")
+        afs_links[0] if afs_links else (
+            creative.get("link_url") or
+            link_data.get("link") or
+            video_data.get("call_to_action", {}).get("value", {}).get("link", "")
+        )
     )
-    headline = (
+
+    # ── Single-value oss fallbacks ─────────────────────────────────────────────
+    oss_headline = (
         creative.get("title") or
         link_data.get("name") or
         video_data.get("title", "")
     )
-    body = (
+    oss_body = (
         creative.get("body") or
         link_data.get("message") or
         video_data.get("message", "")
     )
-
-    afs          = creative.get("asset_feed_spec") or {}
-    afs_titles   = [t.get("text", "") for t in afs.get("titles", []) if t.get("text")]
-    afs_bodies   = [b.get("text", "") for b in afs.get("bodies", []) if b.get("text")]
-    all_headlines = afs_titles if afs_titles else ([headline] if headline else [])
-    all_bodies    = afs_bodies if afs_bodies else ([body] if body else [])
-
-    description = (
+    oss_description = (
         link_data.get("description") or
         video_data.get("call_to_action", {}).get("value", {}).get("link_description", "")
     )
 
+    # ── All variants from asset_feed_spec (preferred), fall back to oss ───────
+    afs_titles       = [t.get("text", "") for t in afs.get("titles", [])       if t.get("text")]
+    afs_bodies       = [b.get("text", "") for b in afs.get("bodies", [])       if b.get("text")]
+    afs_descriptions = [d.get("text", "") for d in afs.get("descriptions", []) if d.get("text")]
+
+    all_headlines    = afs_titles       if afs_titles       else ([oss_headline]    if oss_headline    else [])
+    all_bodies       = afs_bodies       if afs_bodies       else ([oss_body]        if oss_body        else [])
+    all_descriptions = afs_descriptions if afs_descriptions else ([oss_description] if oss_description else [])
+
+    # ── Image hashes for full-res thumbnail fetch ──────────────────────────────
+    image_hashes: List[str] = []
+    for h in [
+        creative.get("image_hash", ""),
+        link_data.get("image_hash", ""),
+        *(img.get("hash", "") for img in afs.get("images", [])),
+    ]:
+        if h and h not in image_hashes:
+            image_hashes.append(h)
+
+    # ── Video IDs for thumbnail fetch ──────────────────────────────────────────
+    video_ids: List[str] = []
+    for v in [
+        video_data.get("video_id", ""),
+        *(vid.get("video_id", "") for vid in afs.get("videos", [])),
+    ]:
+        if v and v not in video_ids:
+            video_ids.append(v)
+
     return {
         "thumbnail_url":    "",
         "landing_page_url": link_url,
-        "headline":         headline,
-        "primary_text":     body,
-        "description":      description,
+        "headline":         all_headlines[0]    if all_headlines    else "",
+        "primary_text":     all_bodies[0]       if all_bodies       else "",
+        "description":      all_descriptions[0] if all_descriptions else "",
         "headlines":        all_headlines,
         "bodies":           all_bodies,
+        "descriptions":     all_descriptions,
+        "image_hashes":     image_hashes,
+        "video_ids":        video_ids,
     }
 
 
-def _fetch_creative_thumbnails(
+def _fetch_full_thumbnails(
     creative_id_to_ad_ids: Dict[str, List[str]],
+    creative_to_parsed: Dict[str, dict],
+    account_id: str,
     access_token: str,
     result: Dict[str, dict],
 ) -> None:
-    cids = list(creative_id_to_ad_ids.keys())
-    for i in range(0, len(cids), 50):
-        batch_cids    = cids[i:i + 50]
-        batch_payload = json.dumps([
-            {
-                "method": "GET",
-                "relative_url": (
-                    f"{cid}?fields=thumbnail_url,image_url"
-                    "&thumbnail_width=1280&thumbnail_height=720"
-                ),
-            }
-            for cid in batch_cids
-        ])
-        try:
-            resp = requests.post(
-                GRAPH_BASE,
-                data={"access_token": access_token, "batch": batch_payload},
-                timeout=30,
-            )
-            resp.raise_for_status()
-            for j, item in enumerate(resp.json()):
-                if item and item.get("code") == 200:
-                    body  = json.loads(item["body"])
-                    thumb = body.get("image_url") or body.get("thumbnail_url", "")
-                    cid   = batch_cids[j]
-                    for ad_id in creative_id_to_ad_ids[cid]:
-                        if ad_id in result:
-                            result[ad_id]["thumbnail_url"] = thumb
-        except Exception as e:
-            print(f"    Warning: thumbnail batch fetch failed: {e}")
+    """
+    Fetch full-resolution, original-aspect thumbnails:
+    - Image creatives: image_hash → /{account_id}/adimages (full-res CDN URL)
+    - Video creatives: video_id   → /{video_id}/thumbnails (is_preferred or widest)
+    - Fallback:        existing batch creative image_url / thumbnail_url
+    """
+    hash_to_ad_ids:     Dict[str, List[str]] = {}
+    video_id_to_ad_ids: Dict[str, List[str]] = {}
+    fallback_cids:      Dict[str, List[str]] = {}
+
+    for cid, ad_ids in creative_id_to_ad_ids.items():
+        parsed       = creative_to_parsed.get(cid, {})
+        image_hashes = parsed.get("image_hashes", [])
+        video_ids    = parsed.get("video_ids", [])
+        if image_hashes:
+            for ad_id in ad_ids:
+                hash_to_ad_ids.setdefault(image_hashes[0], []).append(ad_id)
+        elif video_ids:
+            for ad_id in ad_ids:
+                video_id_to_ad_ids.setdefault(video_ids[0], []).append(ad_id)
+        else:
+            fallback_cids[cid] = ad_ids
+
+    # ── Image hashes → /adimages (full-res original aspect) ───────────────────
+    if hash_to_ad_ids and account_id:
+        hashes = list(hash_to_ad_ids.keys())
+        for i in range(0, len(hashes), 50):
+            batch = hashes[i:i + 50]
+            try:
+                resp = requests.get(
+                    f"{GRAPH_BASE}/{account_id}/adimages",
+                    params={
+                        "access_token": access_token,
+                        "hashes":       json.dumps(batch),
+                        "fields":       "hash,url",
+                    },
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                for img in resp.json().get("data", []):
+                    h   = img.get("hash", "")
+                    url = img.get("url", "")
+                    if h and url and h in hash_to_ad_ids:
+                        for ad_id in hash_to_ad_ids[h]:
+                            if ad_id in result:
+                                result[ad_id]["thumbnail_url"] = url
+            except Exception as e:
+                print(f"    Warning: adimages fetch failed: {e}")
+
+    # ── Video IDs → /thumbnails (is_preferred or widest) ──────────────────────
+    if video_id_to_ad_ids:
+        vids = list(video_id_to_ad_ids.keys())
+        for i in range(0, len(vids), 50):
+            batch_vids    = vids[i:i + 50]
+            batch_payload = json.dumps([
+                {
+                    "method":       "GET",
+                    "relative_url": f"{vid}/thumbnails?fields=uri,width,is_preferred",
+                }
+                for vid in batch_vids
+            ])
+            try:
+                resp = requests.post(
+                    GRAPH_BASE,
+                    data={"access_token": access_token, "batch": batch_payload},
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                for j, item in enumerate(resp.json()):
+                    vid = batch_vids[j]
+                    if item and item.get("code") == 200:
+                        thumbs    = json.loads(item["body"]).get("data", [])
+                        preferred = next((t for t in thumbs if t.get("is_preferred")), None)
+                        if not preferred and thumbs:
+                            preferred = max(thumbs, key=lambda t: t.get("width", 0))
+                        if preferred and vid in video_id_to_ad_ids:
+                            uri = preferred.get("uri", "")
+                            for ad_id in video_id_to_ad_ids[vid]:
+                                if ad_id in result:
+                                    result[ad_id]["thumbnail_url"] = uri
+            except Exception as e:
+                print(f"    Warning: video thumbnail batch failed: {e}")
+
+    # ── Fallback: batch creative image_url / thumbnail_url ────────────────────
+    if fallback_cids:
+        cids = list(fallback_cids.keys())
+        for i in range(0, len(cids), 50):
+            batch_cids    = cids[i:i + 50]
+            batch_payload = json.dumps([
+                {
+                    "method":       "GET",
+                    "relative_url": (
+                        f"{cid}?fields=thumbnail_url,image_url"
+                        "&thumbnail_width=1280&thumbnail_height=720"
+                    ),
+                }
+                for cid in batch_cids
+            ])
+            try:
+                resp = requests.post(
+                    GRAPH_BASE,
+                    data={"access_token": access_token, "batch": batch_payload},
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                for j, item in enumerate(resp.json()):
+                    if item and item.get("code") == 200:
+                        body  = json.loads(item["body"])
+                        thumb = body.get("image_url") or body.get("thumbnail_url", "")
+                        cid   = batch_cids[j]
+                        for ad_id in fallback_cids[cid]:
+                            if ad_id in result:
+                                result[ad_id]["thumbnail_url"] = thumb
+            except Exception as e:
+                print(f"    Warning: thumbnail fallback batch failed: {e}")
 
 
-def fetch_creative_details(ad_ids: List[str], access_token: str) -> Dict[str, dict]:
+def fetch_creative_details(
+    ad_ids: List[str], access_token: str, account_id: str = ""
+) -> Dict[str, dict]:
     """
     Batch-fetch creative details + effective_status + created_time for all ad IDs.
     Returns {ad_id: {thumbnail_url, landing_page_url, headline, primary_text,
-                     status, created_time, ...}}
+                     headlines, bodies, descriptions, status, created_time, ...}}
     """
     if not ad_ids:
         return {}
 
     result: Dict[str, dict] = {}
     creative_id_to_ad_ids: Dict[str, List[str]] = {}
+    creative_to_parsed:    Dict[str, dict]       = {}
 
     for i in range(0, len(ad_ids), 50):
         batch_ids     = ad_ids[i:i + 50]
@@ -413,13 +534,16 @@ def fetch_creative_details(ad_ids: List[str], access_token: str) -> Dict[str, di
                     cid = creative.get("id", "")
                     if cid:
                         creative_id_to_ad_ids.setdefault(cid, []).append(ad_id)
+                        creative_to_parsed[cid] = details
                 else:
                     result[ad_id] = {}
         except Exception as e:
             print(f"    Warning: creative batch fetch failed: {e}")
 
     if creative_id_to_ad_ids:
-        _fetch_creative_thumbnails(creative_id_to_ad_ids, access_token, result)
+        _fetch_full_thumbnails(
+            creative_id_to_ad_ids, creative_to_parsed, account_id, access_token, result
+        )
 
     return result
 
@@ -453,7 +577,7 @@ def fetch_all() -> Dict[str, Any]:
         ad_ids = list(daily_by_ad.keys())
         if ad_ids:
             print(f"    Fetching creative details ({len(ad_ids)} ads)...")
-            creative_data = fetch_creative_details(ad_ids, config.META_ACCESS_TOKEN)
+            creative_data = fetch_creative_details(ad_ids, config.META_ACCESS_TOKEN, acc_id)
         else:
             creative_data = {}
 
@@ -494,8 +618,11 @@ def fetch_all() -> Dict[str, Any]:
                 "thumbnail_url":    creative.get("thumbnail_url", ""),
                 "landing_page_url": creative.get("landing_page_url", ""),
                 "headline":         creative.get("headline", ""),
+                "headlines":        creative.get("headlines", []),
                 "description":      creative.get("description", ""),
+                "descriptions":     creative.get("descriptions", []),
                 "primary_text":     creative.get("primary_text", ""),
+                "bodies":           creative.get("bodies", []),
                 "frequency_7d":     freq_7d,
                 "ci_status":        ci_status,
                 **windows,

@@ -243,24 +243,32 @@ def _populate_doc_content(
     text_parts.append((f"Updated: {date.today().isoformat()}\n\n", "NORMAL_TEXT", None))
 
     for ad in ads:
-        ad_name      = ad.get("ad_name", "")
-        headline     = ad.get("headline", "")
-        description  = ad.get("description", "")
-        primary_text = ad.get("primary_text", "")
-        landing_url  = ad.get("landing_page_url", "")
-        ci_status    = ad.get("ci_status", "")
-        spend_7d     = ad.get("spend_7d") or 0
-        results_7d   = ad.get("results_7d") or 0
-        cpl_7d       = ad.get("cpl_7d")
+        ad_name     = ad.get("ad_name", "")
+        landing_url = ad.get("landing_page_url", "")
+        ci_status   = ad.get("ci_status", "")
+        spend_7d    = ad.get("spend_7d") or 0
+        results_7d  = ad.get("results_7d") or 0
+        cpl_7d      = ad.get("cpl_7d")
+
+        # Multi-variant fields — fall back to single value if lists absent
+        headlines    = ad.get("headlines")    or ([ad.get("headline")]    if ad.get("headline")    else [])
+        descriptions = ad.get("descriptions") or ([ad.get("description")] if ad.get("description") else [])
+        bodies       = ad.get("bodies")       or ([ad.get("primary_text")] if ad.get("primary_text") else [])
 
         text_parts.append((f"{ad_name}\n", "HEADING_2", None))
 
-        if headline:
-            text_parts.append((f"Headline: {headline}\n", "NORMAL_TEXT", None))
-        if description:
-            text_parts.append((f"Description: {description}\n", "NORMAL_TEXT", None))
-        if primary_text:
-            text_parts.append((f"Primary Text:\n{primary_text}\n\n", "NORMAL_TEXT", None))
+        for i, h in enumerate(headlines, 1):
+            label = "Headline" if len(headlines) == 1 else f"Headline {i}"
+            text_parts.append((f"{label}: {h}\n", "NORMAL_TEXT", None))
+
+        for i, d in enumerate(descriptions, 1):
+            label = "Description" if len(descriptions) == 1 else f"Description {i}"
+            text_parts.append((f"{label}: {d}\n", "NORMAL_TEXT", None))
+
+        for i, b in enumerate(bodies, 1):
+            label = "Primary Text" if len(bodies) == 1 else f"Primary Text {i}"
+            text_parts.append((f"{label}:\n{b}\n\n", "NORMAL_TEXT", None))
+
         if landing_url:
             text_parts.append(("Landing Page: ", "NORMAL_TEXT", None))
             text_parts.append((f"{landing_url}\n", "NORMAL_TEXT", landing_url))
@@ -406,30 +414,31 @@ def upload_thumbnails_for_ci(ads: List[dict], account_name: str) -> Dict[str, st
 
         file_name = f"thumb_{ad_id}.jpg"
         try:
-            # Reuse if already uploaded
-            existing_id = _find_file_in_folder(service, file_name, folder_id)
-            if existing_id:
-                result[ad_id] = (
-                    f"https://drive.google.com/thumbnail?id={existing_id}&sz=w400"
-                )
-                continue
-
             image_bytes = _download_image(src_url)
             if not image_bytes:
                 continue
 
-            media    = MediaIoBaseUpload(io.BytesIO(image_bytes), mimetype="image/jpeg")
-            uploaded = service.files().create(
-                body={"name": file_name, "parents": [folder_id]},
-                media_body=media,
-                fields="id",
-            ).execute()
-            file_id = uploaded["id"]
+            media       = MediaIoBaseUpload(io.BytesIO(image_bytes), mimetype="image/jpeg")
+            existing_id = _find_file_in_folder(service, file_name, folder_id)
 
-            service.permissions().create(
-                fileId=file_id,
-                body={"type": "anyone", "role": "reader"},
-            ).execute()
+            if existing_id:
+                # Update content in-place (keeps same file_id / Drive URL)
+                service.files().update(
+                    fileId=existing_id,
+                    media_body=media,
+                ).execute()
+                file_id = existing_id
+            else:
+                uploaded = service.files().create(
+                    body={"name": file_name, "parents": [folder_id]},
+                    media_body=media,
+                    fields="id",
+                ).execute()
+                file_id = uploaded["id"]
+                service.permissions().create(
+                    fileId=file_id,
+                    body={"type": "anyone", "role": "reader"},
+                ).execute()
 
             result[ad_id] = (
                 f"https://drive.google.com/thumbnail?id={file_id}&sz=w400"
